@@ -487,6 +487,14 @@ def help_text(is_admin: bool) -> str:
             "• /contributors — roster with track records\n"
             "• /tiers on|off — toggle tier-gated claiming\n"
             "• /close &lt;id&gt; — stop new claims on a task\n"
+            "\nRole-aware routing (in the group):\n"
+            "• /task &lt;lane&gt; &lt;description&gt; — post a task and @-tag its lane\n"
+            "• /claims &lt;id&gt; — review who claimed a task and their proof\n"
+            "• /assign &lt;id&gt; @user — direct the task to one claimant\n"
+            "• /setrole @user &lt;lane&gt; — register someone to a lane\n"
+            "• /lanes — the current who-does-what map\n"
+            "Contributors take routed tasks with /claim &lt;id&gt; &lt;proof&gt; — "
+            "claiming flags interest; you make every assignment.\n"
             "\nReview happens on the submission messages you receive: "
             "accept, request changes, or route for amplification.\n"
             "\nThe AI agent watches the coordination group and proposes tasks "
@@ -595,3 +603,176 @@ AGENT_DISABLED = (
     "The AI agent isn't switched on — set <code>NEAR_AI_API_KEY</code> in the "
     "environment to enable drafting. Everything else works without it."
 )
+
+
+# ---------------------------------------------------------------------------
+# Role-aware routing flow (announce in group → claim w/ proof → assign)
+# ---------------------------------------------------------------------------
+
+def mention(contributor) -> str:
+    """A group-pingable reference: @username, else a tg:// name-link."""
+    uid = contributor["user_id"]
+    if contributor["username"]:
+        return f"@{contributor['username']}"
+    name = esc(contributor["first_name"] or "contributor")
+    return f'<a href="tg://user?id={uid}">{name}</a>'
+
+
+def _handle(c) -> str:
+    """A plain display handle for a contributor row."""
+    return f"@{c['username']}" if c["username"] else esc(c["first_name"] or str(c["user_id"]))
+
+
+def routed_task_usage() -> str:
+    lanes = ", ".join(f"<code>{k}</code>" for k in config.ROLES)
+    return (
+        "Usage: <code>/task &lt;lane&gt; &lt;description&gt;</code>\n"
+        f"Lanes: {lanes}\n"
+        "e.g. <code>/task video 30s vertical recap of the Seoul meetup</code>"
+    )
+
+
+def unknown_lane(bad: str) -> str:
+    lanes = ", ".join(f"<code>{k}</code>" for k in config.ROLES)
+    return f"“{esc(bad)}” isn't a lane. Lanes: {lanes}"
+
+
+def routed_task_announcement(task_id, lane, description, mentions) -> str:
+    if mentions:
+        who = f"\n\n👥 <b>{role_label(lane)}:</b> {' '.join(mentions)}"
+    else:
+        who = (f"\n\n👥 No one's registered for {role_label(lane)} yet — "
+               "add people with /setrole.")
+    return (
+        f"📋 <b>Task #{task_id}</b> · {role_label(lane)}\n\n"
+        f"{esc(description)}{who}\n\n"
+        f"To take it, claim with proof of relevant work:\n"
+        f"<code>/claim {task_id} &lt;link or short note&gt;</code>\n"
+        "Claiming flags interest — an admin picks who it goes to."
+    )
+
+
+ROUTED_CLAIM_USAGE = (
+    "Usage: <code>/claim &lt;task_id&gt; &lt;proof link or note&gt;</code>\n"
+    "e.g. <code>/claim 5 https://youtu.be/… — my last edit for X</code>"
+)
+
+ROUTED_CLAIM_NEEDS_PROOF = (
+    "A claim needs proof of work — a link or a short note on relevant work "
+    "you've done. No proof, no claim.\n" + ROUTED_CLAIM_USAGE
+)
+
+ROUTED_TASK_NOT_FOUND = "No task with that number — check the announcement."
+
+ROUTED_TASK_CLOSED_FOR_CLAIMS = (
+    "That task is already assigned or wrapped up — it's not taking new claims."
+)
+
+
+def routed_claim_recorded(task_id) -> str:
+    return (
+        f"Claim in for task #{task_id} ✅ — pending admin review. "
+        "If you're picked, I'll tag you here. Thanks for the proof of work."
+    )
+
+
+def routed_task_dm(task_id, lane, description) -> str:
+    """The 1:1 copy of a routed task, delivered to each lane member's DM."""
+    return (
+        f"📋 <b>New {role_label(lane)} task · #{task_id}</b>\n\n"
+        f"{esc(description)}\n\n"
+        "Want it? Tap <b>Apply</b> below and send your proof of work — or use "
+        f"<code>/claim {task_id} &lt;link or note&gt;</code>.\n"
+        "Claiming flags your interest; an admin picks who it goes to."
+    )
+
+
+ROUTED_APPLY_BTN = "🙋 Apply with proof of work"
+
+ROUTED_ASK_PROOF = (
+    "Send a link or a short note about relevant work you've done — that's your "
+    "proof of work, and it's what the admin reviews. (/cancel to stop.)"
+)
+
+ROUTED_APPLY_CLOSED = "That task isn't taking new claims anymore."
+
+
+def routed_task_sent(count: int) -> str:
+    if count == 0:
+        return ("Posted ✅ — but nobody's registered for that lane yet, so no DMs "
+                "went out. Add people with /setrole and they'll get the next one.")
+    return (f"Posted ✅ — and DM'd it to {count} "
+            f"{'person' if count == 1 else 'people'} in the lane.")
+
+
+ROUTED_CLAIMS_USAGE = "Usage: <code>/claims &lt;task_id&gt;</code> — review who claimed a task."
+
+
+def routed_claims_list(task, claims) -> str:
+    if not claims:
+        return (f"No claims yet on task #{task['id']} — {role_label(task['lane'])}.\n"
+                f"<i>{esc(task['description'][:120])}</i>")
+    lines = [
+        f"<b>Claims on task #{task['id']}</b> · {role_label(task['lane'])}\n"
+        f"<i>{esc(task['description'][:120])}</i>"
+    ]
+    for c in claims:
+        flag = {"chosen": " ✅ chosen", "passed": " · passed"}.get(c["status"], "")
+        lines.append(
+            f"\n<b>{_handle(c)}</b>{flag} (<code>{c['user_id']}</code>)\n"
+            f"   ↳ {esc(c['proof'])}"
+        )
+    lines.append(f"\n\nDirect it with <code>/assign {task['id']} @user</code>.")
+    return "\n".join(lines)
+
+
+ROUTED_ASSIGN_USAGE = (
+    "Usage: <code>/assign &lt;task_id&gt; @user</code> (or reply to their message "
+    "with <code>/assign &lt;task_id&gt;</code>). They must have claimed first."
+)
+
+ROUTED_ASSIGN_NOT_CLAIMANT = (
+    "That person hasn't claimed this task — no proof of work on record. "
+    "Pick someone from <code>/claims &lt;task_id&gt;</code>."
+)
+
+ROUTED_ASSIGN_ALREADY = "That task is already assigned."
+
+
+def routed_assigned_group(task_id, assignee_mention, lane) -> str:
+    return (
+        f"✅ <b>Task #{task_id} assigned</b> · {role_label(lane)}\n\n"
+        f"{assignee_mention}, it's yours — the team picked your claim. Go build. 🚀"
+    )
+
+
+def routed_assigned_admin(task_id, contributor) -> str:
+    return (f"Task #{task_id} → {_handle(contributor)}. Their claim is chosen; "
+            "the rest are passed.")
+
+
+def setrole_usage() -> str:
+    lanes = ", ".join(f"<code>{k}</code>" for k in config.ROLES)
+    return (
+        "Usage: <code>/setrole @user &lt;lane&gt;</code>, or reply to their message "
+        f"with <code>/setrole &lt;lane&gt;</code>.\nLanes: {lanes}"
+    )
+
+
+SETROLE_UNKNOWN_USER = (
+    "I don't know that user yet — they need to /start me once so I can tag them. "
+    "Then try again (or reply to one of their messages)."
+)
+
+
+def setrole_done(contributor, lane) -> str:
+    return (f"{_handle(contributor)} is now in the {role_label(lane)} lane — "
+            "they'll be tagged on those tasks.")
+
+
+def lane_map(rows_by_lane) -> str:
+    out = ["<b>Who does what</b>\n"]
+    for lane, people in rows_by_lane:
+        handles = ", ".join(_handle(p) for p in people) or "—"
+        out.append(f"\n<b>{role_label(lane)}</b>\n   {handles}")
+    return "\n".join(out)

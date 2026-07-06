@@ -55,6 +55,7 @@ SUB_PICK, SUB_WORK = range(12, 14)
 FB_TEXT = 14
 AMP_REWARD, AMP_SLOTS, AMP_DEADLINE = range(15, 18)
 PROP_EDIT = 18  # admin refining an agent-drafted proposal
+RCLAIM_PROOF = 19  # contributor sending proof of work via the DM Apply button
 
 
 def is_admin(user_id: int) -> bool:
@@ -939,6 +940,239 @@ async def amp_deadline(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 
 # ===========================================================================
+# Role-aware routing flow — /task, /claim, /claims, /assign, /setrole, /lanes
+# ===========================================================================
+# An admin-directed lifecycle that runs alongside the slot-based board. The bot
+# announces to the group and @-tags a lane; contributors claim with proof of
+# work; an admin directs the task to one chosen claimant. The bot never
+# auto-assigns — that admin approval is the gate.
+
+def _resolve_target(update: Update, context: ContextTypes.DEFAULT_TYPE,
+                    arg: str | None) -> "db.sqlite3.Row | None":
+    """A contributor from a reply-to (preferred) or an @username argument."""
+    reply = update.message.reply_to_message
+    if reply and reply.from_user:
+        u = reply.from_user
+        db.upsert_contributor(u.id, u.username, u.first_name)
+        return db.get_contributor(u.id)
+    if arg:
+        return db.get_contributor_by_username(arg)
+    return None
+
+
+def routed_apply_keyboard(task_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(msg.ROUTED_APPLY_BTN, callback_data=f"rclaim:{task_id}")]]
+    )
+
+
+def _task_id_arg(args) -> int | None:
+    """The task number from the first arg, tolerant of '#2', 'task_2', or '2'."""
+    if not args:
+        return None
+    digits = "".join(ch for ch in args[0] if ch.isdigit())
+    return int(digits) if digits else None
+
+
+async def cmd_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text(msg.ADMIN_ONLY)
+        return
+    # Split off the command and lane, but keep the description verbatim — its
+    # line breaks and links matter — so maxsplit=2 leaves the rest untouched.
+    parts = (update.message.text or "").split(None, 2)
+    if len(parts) < 3:
+        await update.message.reply_html(msg.routed_task_usage())
+        return
+    lane = parts[1].lower().lstrip("#")
+    if lane not in config.ROLES:
+        await update.message.reply_html(msg.unknown_lane(lane))
+        return
+    description = parts[2].strip()
+    task_id = db.create_routed_task(
+        description, lane, update.effective_user.id,
+        chat_id=update.effective_chat.id,
+    )
+    people = db.contributors_with_role(lane)
+    # Announce in the group, @-tagging the lane…
+    announce = await update.effective_chat.send_message(
+        msg.routed_task_announcement(task_id, lane, description,
+                                     [msg.mention(p) for p in people]),
+        parse_mode="HTML", disable_web_page_preview=True,
+    )
+    db.set_routed_task_announcement(task_id, update.effective_chat.id, announce.message_id)
+    # …and DM it to each lane member with a one-tap Apply button.
+    dm_text = msg.routed_task_dm(task_id, lane, description)
+    dm_keyboard = routed_apply_keyboard(task_id)
+    dmed = 0
+    for person in people:
+        try:
+            await context.bot.send_message(
+                person["user_id"], dm_text, parse_mode="HTML",
+                reply_markup=dm_keyboard, disable_web_page_preview=True,
+            )
+            dmed += 1
+        except TelegramError as e:
+            # Blocked the bot or never opened a DM — the group post still reaches them.
+            log.info("Could not DM routed task to %s: %s", person["user_id"], e)
+    await update.message.reply_html(msg.routed_task_sent(dmed))
+
+
+async def cmd_claim_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    task_id = _task_id_arg(context.args)
+    if task_id is None:
+        await update.message.reply_html(msg.ROUTED_CLAIM_USAGE)
+        return
+    proof = " ".join(context.args[1:]).strip()
+    if not proof:
+        await update.message.reply_html(msg.ROUTED_CLAIM_NEEDS_PROOF)
+        return
+    task = db.get_routed_task(task_id)
+    if not task:
+        await update.message.reply_html(msg.ROUTED_TASK_NOT_FOUND)
+        return
+    if task["status"] not in ("open", "claimed"):
+        await update.message.reply_html(msg.ROUTED_TASK_CLOSED_FOR_CLAIMS)
+        return
+    db.upsert_contributor(user.id, user.username, user.first_name)
+    db.upsert_routed_claim(task_id, user.id, proof)
+    if task["status"] == "open":
+        db.set_routed_task_status(task_id, "claimed")
+    await update.message.reply_html(msg.routed_claim_recorded(task_id))
+
+
+async def cmd_claims(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text(msg.ADMIN_ONLY)
+        return
+    task_id = _task_id_arg(context.args)
+    if task_id is None:
+        await update.message.reply_html(msg.ROUTED_CLAIMS_USAGE)
+        return
+    task = db.get_routed_task(task_id)
+    if not task:
+        await update.message.reply_html(msg.ROUTED_TASK_NOT_FOUND)
+        return
+    await update.message.reply_html(
+        msg.routed_claims_list(task, db.routed_claims_for(task["id"])),
+        disable_web_page_preview=True,
+    )
+
+
+async def cmd_assign(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text(msg.ADMIN_ONLY)
+        return
+    task_id = _task_id_arg(context.args)
+    if task_id is None:
+        await update.message.reply_html(msg.ROUTED_ASSIGN_USAGE)
+        return
+    task = db.get_routed_task(task_id)
+    if not task:
+        await update.message.reply_html(msg.ROUTED_TASK_NOT_FOUND)
+        return
+    if task["status"] in ("assigned", "submitted", "done"):
+        await update.message.reply_html(msg.ROUTED_ASSIGN_ALREADY)
+        return
+    target = _resolve_target(
+        update, context, context.args[1] if len(context.args) > 1 else None
+    )
+    if not target:
+        await update.message.reply_html(msg.ROUTED_ASSIGN_USAGE)
+        return
+    if not db.get_routed_claim(task["id"], target["user_id"]):
+        await update.message.reply_html(msg.ROUTED_ASSIGN_NOT_CLAIMANT)
+        return
+    db.assign_routed_task(task["id"], target["user_id"])
+    chat_id = task["chat_id"] or update.effective_chat.id
+    try:
+        await context.bot.send_message(
+            chat_id,
+            msg.routed_assigned_group(task["id"], msg.mention(target), task["lane"]),
+            parse_mode="HTML",
+        )
+    except TelegramError as e:
+        log.warning("Could not announce assignment: %s", e)
+    await update.message.reply_html(msg.routed_assigned_admin(task["id"], target))
+
+
+async def cmd_setrole(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text(msg.ADMIN_ONLY)
+        return
+    args = context.args
+    if update.message.reply_to_message and args:      # reply form: /setrole <lane>
+        lane = args[0].lower().lstrip("#")
+        target = _resolve_target(update, context, None)
+    elif len(args) >= 2:                              # @user form: /setrole @user <lane>
+        lane = args[1].lower().lstrip("#")
+        target = db.get_contributor_by_username(args[0])
+    else:
+        await update.message.reply_html(msg.setrole_usage())
+        return
+    if lane not in config.ROLES:
+        await update.message.reply_html(msg.unknown_lane(lane))
+        return
+    if not target:
+        await update.message.reply_html(msg.SETROLE_UNKNOWN_USER)
+        return
+    db.add_lane(target["user_id"], lane)
+    await update.message.reply_html(msg.setrole_done(target, lane))
+
+
+async def cmd_lanes(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text(msg.ADMIN_ONLY)
+        return
+    rows = [(lane, db.contributors_with_role(lane)) for lane in config.ROLES]
+    await update.message.reply_html(msg.lane_map(rows))
+
+
+async def cb_routed_apply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """DM Apply button → ask the contributor for their proof of work."""
+    query = update.callback_query
+    task_id = int(query.data.split(":", 1)[1])
+    task = db.get_routed_task(task_id)
+    if not task:
+        await query.answer(msg.ROUTED_TASK_NOT_FOUND, show_alert=True)
+        return ConversationHandler.END
+    if task["status"] not in ("open", "claimed"):
+        await query.answer(msg.ROUTED_APPLY_CLOSED, show_alert=True)
+        return ConversationHandler.END
+    context.user_data["rclaim_task_id"] = task_id
+    await query.answer()
+    # The button lives in the contributor's DM, so this prompt and their reply
+    # both land in that DM — the conversation keys cleanly to (DM, user).
+    await query.message.reply_text(msg.ROUTED_ASK_PROOF)
+    return RCLAIM_PROOF
+
+
+async def routed_proof(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    task_id = context.user_data.get("rclaim_task_id")
+    task = db.get_routed_task(task_id) if task_id else None
+    if not task:
+        await update.message.reply_html(msg.ROUTED_TASK_NOT_FOUND)
+        return ConversationHandler.END
+    proof = (update.message.text or "").strip()
+    if not proof:
+        await update.message.reply_html(msg.ROUTED_CLAIM_NEEDS_PROOF)
+        return RCLAIM_PROOF
+    if task["status"] not in ("open", "claimed"):
+        await update.message.reply_html(msg.ROUTED_TASK_CLOSED_FOR_CLAIMS)
+        context.user_data.pop("rclaim_task_id", None)
+        return ConversationHandler.END
+    user = update.effective_user
+    db.upsert_contributor(user.id, user.username, user.first_name)
+    db.upsert_routed_claim(task_id, user.id, proof)
+    if task["status"] == "open":
+        db.set_routed_task_status(task_id, "claimed")
+    context.user_data.pop("rclaim_task_id", None)
+    await update.message.reply_html(msg.routed_claim_recorded(task_id))
+    return ConversationHandler.END
+
+
+# ===========================================================================
 # Status views, close, help, cancel
 # ===========================================================================
 
@@ -1032,7 +1266,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     for key in ("nt", "submit_task_id", "feedback_sub_id", "amp_sub_id",
-                "amp_reward", "amp_slots", "edit_prop_id", "edit_card"):
+                "amp_reward", "amp_slots", "edit_prop_id", "edit_card",
+                "rclaim_task_id"):
         context.user_data.pop(key, None)
     await update.message.reply_text(msg.FLOW_CANCELLED)
     return ConversationHandler.END
@@ -1157,6 +1392,14 @@ def main() -> None:
         name="proposal_edit", persistent=True,
     ))
 
+    # Applying to a routed task via the DM Apply button (contributors)
+    app.add_handler(ConversationHandler(
+        entry_points=[CallbackQueryHandler(cb_routed_apply, pattern=r"^rclaim:")],
+        states={RCLAIM_PROOF: [MessageHandler(text_only, routed_proof)]},
+        fallbacks=[cancel],
+        name="routed_apply", persistent=True,
+    ))
+
     # Simple commands and standalone buttons
     app.add_handler(CommandHandler("start", cmd_start, filters=private))
     app.add_handler(CommandHandler("roles", cmd_roles, filters=private))
@@ -1169,6 +1412,14 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     # /draft works in the group or a DM (admin-only inside the handler).
     app.add_handler(CommandHandler("draft", cmd_draft))
+    # Role-aware routing flow. No private filter — these run in the group
+    # (announce + @-tag there); admin-only ones are guarded inside the handler.
+    app.add_handler(CommandHandler("task", cmd_task))
+    app.add_handler(CommandHandler("claim", cmd_claim_task))
+    app.add_handler(CommandHandler("claims", cmd_claims))
+    app.add_handler(CommandHandler("assign", cmd_assign))
+    app.add_handler(CommandHandler("setrole", cmd_setrole))
+    app.add_handler(CommandHandler("lanes", cmd_lanes))
     # /onboard works anywhere (it's meant for groups); "onbaord" alias
     # included so the common typo still lands.
     app.add_handler(CommandHandler(["onboard", "onbaord"], cmd_onboard))

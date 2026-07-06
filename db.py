@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS proposals (
 
 def init() -> None:
     conn().executescript(SCHEMA)
+    conn().executescript(ROUTING_SCHEMA)
     _migrate()
     conn().commit()
 
@@ -452,3 +453,121 @@ def resolve_proposal(prop_id: int, status: str, task_id: int | None = None) -> N
         (status, task_id, prop_id),
     )
     conn().commit()
+
+
+# ---------------------------------------------------------------------------
+# Role-aware routing flow (admin posts → @-tag lane → claim w/ proof → assign)
+# ---------------------------------------------------------------------------
+# An admin-directed lifecycle alongside the slot-based board: tasks are
+# announced in the group, claimed with proof of work, and directed to one
+# chosen contributor by an admin — the bot never auto-assigns. Kept in its own
+# tables so the existing claim/slot flow is untouched. The `contributors`
+# table doubles as the who-does-what map (roles == lanes).
+
+ROUTING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routed_tasks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    description TEXT NOT NULL,
+    lane        TEXT NOT NULL,                    -- a config.ROLES key
+    status      TEXT NOT NULL DEFAULT 'open',     -- open|claimed|assigned|submitted|done
+    assignee    INTEGER,                          -- chosen contributor, once assigned
+    created_by  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    chat_id     INTEGER,                          -- group it was announced in
+    message_id  INTEGER                           -- the announcement message
+);
+
+CREATE TABLE IF NOT EXISTS routed_claims (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    INTEGER NOT NULL REFERENCES routed_tasks(id),
+    user_id    INTEGER NOT NULL REFERENCES contributors(user_id),
+    proof      TEXT NOT NULL,                     -- link or short note; required
+    status     TEXT NOT NULL DEFAULT 'pending',   -- pending|chosen|passed
+    created_at TEXT NOT NULL,
+    UNIQUE (task_id, user_id)                     -- re-claiming updates the proof
+);
+"""
+
+
+def get_contributor_by_username(username: str) -> sqlite3.Row | None:
+    uname = (username or "").lstrip("@")
+    if not uname:
+        return None
+    return conn().execute(
+        "SELECT * FROM contributors WHERE username=? COLLATE NOCASE", (uname,)
+    ).fetchone()
+
+
+def add_lane(user_id: int, lane: str) -> None:
+    """Attach a lane to a contributor's roles (the who-does-what map)."""
+    roles = get_roles(user_id)
+    if lane not in roles:
+        roles.append(lane)
+        set_roles(user_id, roles)
+
+
+def create_routed_task(description: str, lane: str, created_by: int,
+                       chat_id: int | None = None) -> int:
+    cur = conn().execute(
+        "INSERT INTO routed_tasks (description, lane, created_by, created_at, chat_id) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (description, lane, created_by, _now(), chat_id),
+    )
+    conn().commit()
+    return cur.lastrowid
+
+
+def get_routed_task(task_id: int) -> sqlite3.Row | None:
+    return conn().execute(
+        "SELECT * FROM routed_tasks WHERE id=?", (task_id,)
+    ).fetchone()
+
+
+def set_routed_task_announcement(task_id: int, chat_id: int, message_id: int) -> None:
+    conn().execute(
+        "UPDATE routed_tasks SET chat_id=?, message_id=? WHERE id=?",
+        (chat_id, message_id, task_id),
+    )
+    conn().commit()
+
+
+def set_routed_task_status(task_id: int, status: str) -> None:
+    """Move a routed task along its lifecycle. Hook for submitted/done later."""
+    conn().execute("UPDATE routed_tasks SET status=? WHERE id=?", (status, task_id))
+    conn().commit()
+
+
+def upsert_routed_claim(task_id: int, user_id: int, proof: str) -> None:
+    conn().execute(
+        "INSERT INTO routed_claims (task_id, user_id, proof, created_at) "
+        "VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(task_id, user_id) DO UPDATE SET proof=excluded.proof, "
+        "status='pending', created_at=excluded.created_at",
+        (task_id, user_id, proof, _now()),
+    )
+    conn().commit()
+
+
+def get_routed_claim(task_id: int, user_id: int) -> sqlite3.Row | None:
+    return conn().execute(
+        "SELECT * FROM routed_claims WHERE task_id=? AND user_id=?", (task_id, user_id)
+    ).fetchone()
+
+
+def routed_claims_for(task_id: int) -> list[sqlite3.Row]:
+    return conn().execute(
+        "SELECT rc.*, c.username, c.first_name FROM routed_claims rc "
+        "JOIN contributors c ON c.user_id = rc.user_id "
+        "WHERE rc.task_id=? ORDER BY rc.id",
+        (task_id,),
+    ).fetchall()
+
+
+def assign_routed_task(task_id: int, user_id: int) -> None:
+    """Direct a task to one claimant: their claim chosen, the rest passed."""
+    c = conn()
+    c.execute("UPDATE routed_tasks SET assignee=?, status='assigned' WHERE id=?",
+              (user_id, task_id))
+    c.execute("UPDATE routed_claims SET status=CASE WHEN user_id=? THEN 'chosen' "
+              "ELSE 'passed' END WHERE task_id=?", (user_id, task_id))
+    c.commit()
