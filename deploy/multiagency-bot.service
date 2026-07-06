@@ -1,0 +1,13 @@
+[Unit]
+Description=MultiAgency Task-Routing Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/multiagency-bot
+ExecStart=/opt/multiagency-bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
